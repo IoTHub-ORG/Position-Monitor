@@ -1,0 +1,109 @@
+name: Build & Release DeskSense Firmware
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (leave blank to update 'latest')"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile MEMENTO & M5StickC Plus2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio/cache
+            ~/.platformio/platforms
+            ~/.platformio/packages
+          key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build Adafruit MEMENTO firmware
+        run: pio run -e memento
+
+      - name: Build M5StickC Plus2 firmware
+        run: pio run -e m5stickc_plus2
+
+      - name: Collect release binaries
+        run: |
+          mkdir -p dist
+          # Application-only binaries (use these for M5Launcher / OTA)
+          cp .pio/build/memento/firmware.bin dist/desksense-memento-app.bin
+          cp .pio/build/m5stickc_plus2/firmware.bin dist/desksense-m5stickc_plus2-app.bin
+
+          # Full merged binaries (flash directly at 0x0 via esptool or web flasher)
+          cp .pio/build/memento/firmware-merged.bin dist/desksense-memento-merged.bin
+          cp .pio/build/m5stickc_plus2/firmware-merged.bin dist/desksense-m5stickc_plus2-merged.bin
+
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desksense-firmware-bins
+          path: dist/*.bin
+          retention-days: 30
+
+      - name: Determine release tag
+        if: github.event_name != 'pull_request'
+        id: release_meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "name=DeskSense ${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            echo "tag=${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+            echo "name=DeskSense ${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+            echo "name=DeskSense Latest Build" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release with both binaries
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          make_latest: true
+          body: |
+            Automated dual-board build from commit `${{ github.sha }}`.
+
+            ### Files Included
+            - **`desksense-m5stickc_plus2-app.bin`** — M5StickC Plus2 app binary (for **M5Launcher** / OTA)
+            - **`desksense-m5stickc_plus2-merged.bin`** — M5StickC Plus2 full flash image (`0x0`)
+            - **`desksense-memento-app.bin`** — Adafruit MEMENTO app binary (for OTA / launcher)
+            - **`desksense-memento-merged.bin`** — Adafruit MEMENTO full flash image (`0x0`)
+          files: |
+            dist/desksense-m5stickc_plus2-app.bin
+            dist/desksense-m5stickc_plus2-merged.bin
+            dist/desksense-memento-app.bin
+            dist/desksense-memento-merged.bin
